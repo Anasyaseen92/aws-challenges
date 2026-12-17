@@ -91,8 +91,55 @@ function* statementsOf(document) {
 // returns { decision: 'Allow' | 'Deny', reason: 'allowed' | 'explicit-deny' | 'no-allow' | 'outside-boundary',
 //           matched: { policy, statement, sid } | null }   (policy: index in `policies`, or 'boundary')
 export function evaluate(request, policies, boundary = null) {
-  // YOUR TURN start
-  // HINT: loop over every statement of every policy and the boundary; a matching Deny returns first.
-  // HINT: then look for a matching Allow in the policies; then, if there is a boundary, one in the boundary.
-  // YOUR TURN end
+  for (let policyIndex = 0; policyIndex < toArray(policies).length; policyIndex++) {
+    const policy = policies[policyIndex];
+    for (const { statement, index } of statementsOf(policy)) {
+      if (statement.Effect === 'Deny' && statementMatches(statement, request)) {
+        return {
+          decision: 'Deny',
+          reason: 'explicit-deny',
+          matched: { policy: policyIndex, statement: index, sid: statement.Sid },
+        };
+      }
+    }
+  }
+
+  if (boundary) {
+    for (const { statement, index } of statementsOf(boundary)) {
+      if (statement.Effect === 'Deny' && statementMatches(statement, request)) {
+        return {
+          decision: 'Deny',
+          reason: 'explicit-deny',
+          matched: { policy: 'boundary', statement: index, sid: statement.Sid },
+        };
+      }
+    }
+  }
+
+  for (let policyIndex = 0; policyIndex < toArray(policies).length; policyIndex++) {
+    const policy = policies[policyIndex];
+    for (const { statement, index } of statementsOf(policy)) {
+      if (statement.Effect === 'Allow' && statementMatches(statement, request)) {
+        if (boundary) {
+          for (const boundaryMatch of statementsOf(boundary)) {
+            if (boundaryMatch.statement.Effect === 'Allow' && statementMatches(boundaryMatch.statement, request)) {
+              return {
+                decision: 'Allow',
+                reason: 'allowed',
+                matched: { policy: policyIndex, statement: index, sid: statement.Sid },
+              };
+            }
+          }
+          return { decision: 'Deny', reason: 'outside-boundary', matched: null };
+        }
+        return {
+          decision: 'Allow',
+          reason: 'allowed',
+          matched: { policy: policyIndex, statement: index, sid: statement.Sid },
+        };
+      }
+    }
+  }
+
+  return { decision: 'Deny', reason: 'no-allow', matched: null };
 }

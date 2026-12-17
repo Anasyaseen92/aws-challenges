@@ -23,11 +23,50 @@ export const widePolicy = {
 // Rule of thumb: one statement per set of resources. When 3 or more resources share a folder
 // (the part of the ARN before the last "/" or ":"), write the folder once with a /* or :* ending.
 export function narrow(events) {
-  // YOUR TURN start
-  // HINT: group the events by action, keeping the distinct resources of each action.
-  // HINT: collapse(resources) -> if 3 or more share a folder, use folder + '*'; otherwise list them.
-  // HINT: actions that end up with the same resource list can share one statement. Sort for a stable result.
-  // YOUR TURN end
+  const resourcesByAction = new Map();
+  for (const event of events) {
+    if (!resourcesByAction.has(event.action)) resourcesByAction.set(event.action, new Set());
+    resourcesByAction.get(event.action).add(event.resource);
+  }
+
+  const collapse = (resources) => {
+    const distinct = [...new Set(resources)].sort();
+    if (distinct.length < 3) return distinct;
+
+    const candidates = new Map();
+    for (const resource of distinct) {
+      for (const delimiter of ['/', ':']) {
+        const index = resource.lastIndexOf(delimiter);
+        if (index >= 0) {
+          const prefix = resource.slice(0, index + 1);
+          candidates.set(prefix, (candidates.get(prefix) ?? 0) + 1);
+        }
+      }
+    }
+
+    const best = [...candidates.entries()]
+      .filter(([, count]) => count >= 3)
+      .sort((a, b) => b[0].length - a[0].length || b[1] - a[1])[0];
+    return best ? [`${best[0]}*`] : distinct;
+  };
+
+  const actionsByResources = new Map();
+  for (const [action, resourceSet] of [...resourcesByAction.entries()].sort()) {
+    const resources = collapse(resourceSet);
+    const key = JSON.stringify(resources);
+    if (!actionsByResources.has(key)) actionsByResources.set(key, { resources, actions: [] });
+    actionsByResources.get(key).actions.push(action);
+  }
+
+  const Statement = [...actionsByResources.values()]
+    .map(({ resources, actions }) => ({
+      Effect: 'Allow',
+      Action: actions.length === 1 ? actions[0] : actions.sort(),
+      Resource: resources.length === 1 ? resources[0] : resources,
+    }))
+    .sort((a, b) => JSON.stringify(a.Action).localeCompare(JSON.stringify(b.Action)));
+
+  return { Version: '2012-10-17', Statement };
 }
 
 // Requests the API never made. A good policy refuses them; the wide one allows most of them.

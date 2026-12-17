@@ -11,24 +11,53 @@ const doc = (...Statement) => ({ Version: '2012-10-17', Statement });
 
 // STEP 2: the API. It reads and writes notes under notes/, and sends a job to the queue. Nothing else.
 export const apiPolicy = doc(
-  // YOUR TURN start
-  // HINT: two Allow statements. Action is a list of exact actions, Resource is a specific ARN (a prefix ending in /* is fine).
-  // YOUR TURN end
+  {
+    Sid: 'ReadWriteNotes',
+    Effect: 'Allow',
+    Action: ['s3:GetObject', 's3:PutObject'],
+    Resource: `${BUCKET}/notes/*`,
+  },
+  { Sid: 'SendJobs', Effect: 'Allow', Action: 'sqs:SendMessage', Resource: QUEUE },
 );
 
 // STEP 3: the worker. It takes jobs from the queue, reads notes, and writes finished exports under exports/.
 export const workerPolicy = doc(
-  // YOUR TURN start
-  // HINT: queue actions: ReceiveMessage, DeleteMessage, ChangeMessageVisibility, GetQueueAttributes.
-  // YOUR TURN end
+  {
+    Sid: 'TakeJobs',
+    Effect: 'Allow',
+    Action: ['sqs:ReceiveMessage', 'sqs:DeleteMessage', 'sqs:ChangeMessageVisibility', 'sqs:GetQueueAttributes'],
+    Resource: QUEUE,
+  },
+  { Sid: 'ReadNotes', Effect: 'Allow', Action: 's3:GetObject', Resource: `${BUCKET}/notes/*` },
+  { Sid: 'WriteExports', Effect: 'Allow', Action: 's3:PutObject', Resource: `${BUCKET}/exports/*` },
 );
 
 // STEP 4: the weekly report job. Read only, notes only, only from inside the VPC (10.20.0.0/16), and only in us-east-1.
 export const reportPolicy = doc(
-  // YOUR TURN start
-  // HINT: ListBucket needs the bucket ARN and a StringLike condition on s3:prefix; GetObject needs the object ARNs.
-  // HINT: both need an IpAddress condition on aws:SourceIp. Add a Deny with StringNotEquals on aws:RequestedRegion.
-  // YOUR TURN end
+  {
+    Sid: 'ListNotes',
+    Effect: 'Allow',
+    Action: 's3:ListBucket',
+    Resource: BUCKET,
+    Condition: {
+      StringLike: { 's3:prefix': 'notes/*' },
+      IpAddress: { 'aws:SourceIp': '10.20.0.0/16' },
+    },
+  },
+  {
+    Sid: 'ReadNotes',
+    Effect: 'Allow',
+    Action: 's3:GetObject',
+    Resource: `${BUCKET}/notes/*`,
+    Condition: { IpAddress: { 'aws:SourceIp': '10.20.0.0/16' } },
+  },
+  {
+    Sid: 'OnlyUsEast1',
+    Effect: 'Deny',
+    Action: 's3:*',
+    Resource: '*',
+    Condition: { StringNotEquals: { 'aws:RequestedRegion': 'us-east-1' } },
+  },
 );
 
 export const policies = { api: apiPolicy, worker: workerPolicy, report: reportPolicy };
