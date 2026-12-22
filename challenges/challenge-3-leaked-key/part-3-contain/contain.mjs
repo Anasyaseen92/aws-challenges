@@ -1,5 +1,6 @@
 // STEP 1: the guard first. Containment changes users and keys, so it must only ever touch the emulator.
 import '../../../toolkit/guard.js';
+import fs from 'node:fs';
 import { CreateAccessKeyCommand, CreateUserCommand, GetUserPolicyCommand, ListAccessKeysCommand, PutUserPolicyCommand, UpdateAccessKeyCommand } from '@aws-sdk/client-iam';
 import { iam as makeIam, resetEmulator } from '../../../toolkit/aws.js';
 import { evaluate } from '../../../toolkit/models/policy.js';
@@ -10,22 +11,70 @@ import { LEAKED_KEY, TRUSTED_IPS, scopeKey } from '../part-2-scope/scope-key.mjs
 export const title = 'Challenge 3, part 3: containment plan and runbook entry';
 export const PHASES = ['Detect', 'Contain', 'Eradicate', 'Recover', 'Learn'];
 export const POLICY_NAME = 'ContainLeakedKey';
+export const RUNBOOK_FILE = new URL('./runbook.md', import.meta.url);
 
 // STEP 2: a policy that stops everything the user could do, whatever other policies say (your turn).
 export function denyPolicy() {
-  // YOUR TURN start
-  // HINT: one statement, Effect Deny, Action '*', Resource '*'. An explicit deny beats every allow.
-  // YOUR TURN end
+  return {
+    Version: '2012-10-17',
+    Statement: [{ Sid: 'DenyEverything', Effect: 'Deny', Action: '*', Resource: '*' }],
+  };
 }
 
 // STEP 3: the containment plan, in the order it must happen (your turn).
 // Each step: { order, phase, action, api, params }. The first two steps have an api this repository can run
 // on the emulator: 'iam:UpdateAccessKey' and 'iam:PutUserPolicy'. The rest are for a person.
 export function buildPlan(scope) {
-  // YOUR TURN start
-  // HINT: Contain first (switch the key off, attach the deny policy), then Eradicate (remove what the stranger started),
-  // HINT: then Recover (a new key or, better, no key), then Learn. Use scope.owner, scope.keyId, scope.suspect.*.
-  // YOUR TURN end
+  const { owner, keyId, suspect, trustedIps } = scope;
+
+  // Servers can only be terminated in the region they run in, so group the ids by region.
+  // Regions where the stranger was active but started nothing still get checked.
+  const servers = suspect.regions.map((region) => ({
+    region,
+    InstanceIds: suspect.instances.filter((i) => i.region === region).map((i) => i.id),
+  }));
+  const terminate = servers.filter((s) => s.InstanceIds.length).map((s) => `${s.InstanceIds.join(', ')} in ${s.region}`).join('; ');
+  const checkOnly = servers.filter((s) => !s.InstanceIds.length).map((s) => s.region).join(', ');
+
+  const steps = [
+    {
+      phase: 'Contain',
+      action: `Switch off the leaked key ${keyId} of ${owner}`,
+      api: 'iam:UpdateAccessKey',
+      params: { UserName: owner, AccessKeyId: keyId, Status: 'Inactive' },
+    },
+    {
+      phase: 'Contain',
+      action: `Attach the deny-everything policy ${POLICY_NAME} to ${owner}`,
+      api: 'iam:PutUserPolicy',
+      params: { UserName: owner, PolicyName: POLICY_NAME, PolicyDocument: JSON.stringify(denyPolicy()) },
+    },
+    {
+      phase: 'Eradicate',
+      action: `Terminate the ${suspect.instancesLaunched} servers the stranger started: ${terminate || 'none'}${checkOnly ? `. Also check ${checkOnly} for unknown servers` : ''}`,
+      api: 'ec2:TerminateInstances',
+      params: { servers },
+    },
+    {
+      phase: 'Eradicate',
+      action: `Find and remove users, keys and roles nobody on the team created since ${suspect.firstSeen}`,
+      api: 'iam:ListUsers, iam:ListAccessKeys, iam:ListRoles',
+      params: { createdSince: suspect.firstSeen },
+    },
+    {
+      phase: 'Recover',
+      action: `Give ${owner} an IAM role with temporary credentials instead of a stored key, then delete the old key`,
+      api: 'iam:CreateRole, iam:DeleteAccessKey',
+      params: { UserName: owner, AccessKeyId: keyId },
+    },
+    {
+      phase: 'Learn',
+      action: `Raise an alert when ${owner} is used from any address other than ${trustedIps.join(', ')}`,
+      api: 'events:PutRule',
+      params: { UserName: owner, trustedIps },
+    },
+  ];
+  return steps.map((step, i) => ({ order: i + 1, ...step }));
 }
 
 // Runs the steps this repository can run on the emulator. The others are listed as "for a person".
@@ -46,10 +95,46 @@ export async function execute(plan, iam) {
 // STEP 4: the runbook entry, in plain markdown, one heading per phase (your turn).
 // It must carry the numbers a tired person at 3am needs: the key, the owner, first and last time, calls, notes read, servers started.
 export function runbookEntry(scope, plan = buildPlan(scope)) {
-  // YOUR TURN start
-  // HINT: start with a title line, then for each phase in PHASES a "## Phase" heading and a list of what to do or know.
-  // HINT: Detect describes what was seen; the other phases list the plan steps whose phase matches.
-  // YOUR TURN end
+  const s = scope.suspect;
+  const list = (values) => values.join(', ') || 'none';
+
+  // What a person needs to know in each phase, next to the plan steps.
+  const notes = {
+    Detect: [
+      `Signal: one access key used from more than one address. The log has ${scope.logEvents} events from ${scope.logKeys} access keys.`,
+      `Key: ${scope.keyId}, owner ${scope.owner}`,
+      `Trusted address: ${list(scope.trustedIps)} (${scope.trustedCalls} normal calls)`,
+      `Suspicious address: ${list(s.sourceIps)} (${s.calls} calls: ${s.succeeded} succeeded, ${s.failed} failed)`,
+      `First call ${s.firstSeen}, last call ${s.lastSeen} (${s.minutes} minutes)`,
+      `Regions called: ${list(s.regions)}`,
+      `Succeeded: ${s.objectsRead} notes read from ${list(s.bucketsRead)}`,
+      `Succeeded: ${s.instancesLaunched} servers started (${list(s.instances.map((i) => `${i.id} in ${i.region}`))})`,
+      `Succeeded, changed something: ${list(s.writes)}`,
+      ...s.failedByEvent.map(([name, count]) => `Failed attempt, nothing happened: ${name} (${count} times)`),
+    ],
+    Contain: [
+      'Do both steps before anything else, signed in as an administrator, not with the leaked key.',
+      `The deny policy also stops the real ${scope.owner} robot. Tell the team that deploys are paused.`,
+    ],
+    Eradicate: [
+      'This log covers one key only. Look for changes made by any other identity in the same period before calling it clean.',
+    ],
+    Recover: [
+      `Remove ${POLICY_NAME} only if ${scope.owner} is still needed, and only after the leaked key is deleted.`,
+      `The ${s.objectsRead} notes were copied and cannot be taken back. Decide with the note owners and legal who must be told.`,
+    ],
+    Learn: [
+      'Find out how the key leaked (repository, chat, build log) and close that path.',
+      'Limit the robot role to the actions and regions it needs. Deploys do not need to read notes or start servers.',
+    ],
+  };
+
+  const sections = PHASES.map((phase) => {
+    const steps = plan.filter((p) => p.phase === phase).map((p) => `${p.order}. ${p.action} (${p.api})`);
+    const blocks = [steps, notes[phase].map((note) => `- ${note}`)].filter((lines) => lines.length);
+    return `## ${phase}\n\n${blocks.map((lines) => lines.join('\n')).join('\n\n')}`;
+  });
+  return `# Runbook: leaked access key of ${scope.owner}\n\n${sections.join('\n\n')}\n`;
 }
 
 // Which calls of the stranger would still go through if the deny policy and an allow-everything policy were both attached?
@@ -76,6 +161,9 @@ export async function run() {
   const key = (await iam.send(new ListAccessKeysCommand({ UserName: scope.owner }))).AccessKeyMetadata[0];
   const attached = await iam.send(new GetUserPolicyCommand({ UserName: scope.owner, PolicyName: POLICY_NAME }));
   const after = stillAllowed(events, scope);
+
+  // STEP 5: save the runbook entry next to this script, about the real key and not the practice one.
+  fs.writeFileSync(RUNBOOK_FILE, runbookEntry(scope, plan));
 
   return {
     facts: [
